@@ -5,6 +5,19 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.0.0/),
 и этот проект придерживается [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.5.4] - 2026-11-30
+
+
+### Новые возможности
+
+- **mcp:** Передавать параметры инструментов Code Style
+
+
+### Тестирование
+
+- **mcp:** Проверить выдачу нарушений Code Style (Task #23)
+
+
 ## [0.5.3] - 2026-11-26
 
 
