@@ -371,6 +371,19 @@ export type ToolParamsShape = Record<string, z.ZodTypeAny>;
  * @returns поля схемы инструмента
  */
 export function paramsForCommand(commandId: string): ToolParamsShape {
+	if (commandId.startsWith("1c-platform-tools.codeStyle.")) {
+		return {
+			...commonShape,
+			// Проверка сохраняет все ключи, а схема без propertyNames совместима с Cursor.
+			params: z
+				.unknown()
+				.refine((value) => value !== null && typeof value === "object" && !Array.isArray(value))
+				.meta({ type: "object", additionalProperties: true })
+				.optional()
+				.describe("JSON-параметры операции Code Style; каталог и контракт доступны через codeStyle_describe"),
+		};
+	}
+
 	if (WINDOW_COMMANDS.includes(commandId)) {
 		return commandId === "1c-platform-tools.project.select"
 			? { wait: commonShape.wait, ...projectSelectShape }

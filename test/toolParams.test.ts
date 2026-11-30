@@ -11,6 +11,20 @@ function keys(commandId: string): string[] {
 }
 
 describe("paramsForCommand", () => {
+	it("команды Code Style принимают только общие поля и произвольный JSON-объект", () => {
+		const params = { extra: { values: [true, false, null, 1, "текст", { nested: [] }] } };
+		for (const command of ["describe", "manage", "getIssues"]) {
+			const shape = paramsForCommand(`1c-platform-tools.codeStyle.${command}`);
+			assert.deepStrictEqual(Object.keys(shape).sort(), ["params", "projectPath", "wait"]);
+			assert.strictEqual(shape.params.parse(undefined), undefined);
+			assert.deepStrictEqual(shape.params.parse(params), params);
+			for (const invalid of [JSON.stringify(params), [], null, false, 1]) {
+				assert.strictEqual(shape.params.safeParse(invalid).success, false);
+			}
+		}
+		assert.deepStrictEqual(keys("1c-platform-tools.env.status"), ["projectPath", "wait"]);
+	});
+
 	it("общие параметры есть у любой команды", () => {
 		for (const id of ["1c-platform-tools.test.runXUnit", "1c-platform-tools.env.selectProfile"]) {
 			const shape = keys(id);

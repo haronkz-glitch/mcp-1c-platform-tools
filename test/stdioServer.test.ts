@@ -51,11 +51,28 @@ describe("запуск MCP-сервера по stdio", () => {
 	before(async () => {
 		home = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-home-"));
 		project = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-project-"));
-		channel = await startChannel((request) =>
-			request.method === "listCommands"
-				? { result: { descriptors: [{ id: "1c-platform-tools.env.status", title: "Состояние окружения", supportsWait: true }] } }
-				: { result: { ok: true, commandResult: { success: true, exitCode: 0, stdout: "профиль dev", stderr: "" } } }
-		);
+		channel = await startChannel((request) => {
+			if (request.method === "listCommands") {
+				return { result: { descriptors: [
+					{ id: "1c-platform-tools.env.status", title: "Состояние окружения", supportsWait: true },
+					...["describe", "manage", "getIssues"].map(name => ({
+						id: `1c-platform-tools.codeStyle.${name}`, title: `Code Style ${name}`, supportsWait: true,
+					})),
+				] } };
+			}
+			if (request.params?.commandId === "1c-platform-tools.codeStyle.manage") {
+				return { result: { ok: true, commandResult: {
+					success: true, exitCode: 0, stdout: "", stderr: "", data: { changedCount: 1 },
+				} } };
+			}
+			if (request.params?.commandId === "1c-platform-tools.codeStyle.getIssues") {
+				const message = "Получение нарушений Code Style пока не реализовано";
+				return { result: { ok: true, commandResult: {
+					success: false, exitCode: 1, stdout: "", stderr: message, data: { error: { code: "notImplemented", message } },
+				} } };
+			}
+			return { result: { ok: true, commandResult: { success: true, exitCode: 0, stdout: "профиль dev", stderr: "" } } };
+		});
 	});
 
 	after(async () => {
@@ -83,7 +100,8 @@ describe("запуск MCP-сервера по stdio", () => {
 		const client = await startServer(home, project);
 		try {
 			const { tools } = await client.listTools();
-			assert.deepStrictEqual(tools.map((tool) => tool.name).sort(), ["env_status", "onec_platform_tools_status"]);
+			assert.deepStrictEqual(tools.map((tool) => tool.name).sort(),
+				["codeStyle_describe", "codeStyle_getIssues", "codeStyle_manage", "env_status", "onec_platform_tools_status"]);
 
 			const answer = await client.callTool({ name: "env_status", arguments: {} });
 			assert.notStrictEqual(answer.isError, true);
@@ -92,6 +110,42 @@ describe("запуск MCP-сервера по stdio", () => {
 			const call = channel.requests.find((request) => request.method === "executeCommand");
 			assert.strictEqual(call?.token, "token-erp");
 			assert.strictEqual(call?.params?.commandId, "1c-platform-tools.env.status");
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("публикует схему Code Style и передаёт вложенные параметры неизменными", async () => {
+		registerWindow(windowRegistryDir(home), { id: "erp", pipe: channel.pipe, folders: [project] });
+		const client = await startServer(home, project);
+		try {
+			const { tools } = await client.listTools();
+			for (const name of ["codeStyle_describe", "codeStyle_manage", "codeStyle_getIssues"]) {
+				const schema = tools.find(tool => tool.name === name)?.inputSchema;
+				assert.deepStrictEqual(Object.keys(schema?.properties ?? {}).sort(), ["params", "projectPath", "wait"]);
+				assert.match(JSON.stringify(schema?.properties?.params), /"type":"object"/);
+				assert.doesNotMatch(JSON.stringify(schema), /"propertyNames"/);
+			}
+
+			const before = channel.requests.length;
+			const invalid = await client.callTool({ name: "codeStyle_manage", arguments: { params: "{}" } });
+			assert.strictEqual(invalid.isError, true);
+			assert.strictEqual(channel.requests.length, before);
+
+			const params = { action: "otherAction", changes: [{ group: { key: "queries" }, enabled: false }],
+				values: [1, null, true], ["__proto__"]: null };
+			const answer = await client.callTool({ name: "codeStyle_manage", arguments: { params, projectPath: project } });
+			assert.notStrictEqual(answer.isError, true);
+			assert.match(JSON.stringify(answer.content), /changedCount/);
+			const call = channel.requests.at(-1);
+			assert.strictEqual(call?.method, "executeCommand");
+			assert.strictEqual(call?.params?.commandId, "1c-platform-tools.codeStyle.manage");
+			assert.strictEqual(call?.params?.projectPath, project);
+			assert.deepStrictEqual(call?.params?.args, [{ params, wait: true }]);
+
+			const issues = await client.callTool({ name: "codeStyle_getIssues", arguments: {} });
+			assert.strictEqual(issues.isError, true);
+			assert.match(JSON.stringify(issues.content), /notImplemented/);
 		} finally {
 			await client.close();
 		}
