@@ -34,6 +34,7 @@ async function startServer(home: string, folder: string, windowId?: string): Pro
 			USERPROFILE: home,
 			MCP_1C_LOG_LEVEL: "error",
 			MCP_1C_WINDOW_WAIT_MS: "0",
+			MCP_1C_WAIT_TIMEOUT_MS: "90000",
 			...(windowId ? { MCP_1C_WINDOW: windowId } : {}),
 		},
 		stderr: "ignore",
@@ -47,6 +48,23 @@ describe("запуск MCP-сервера по stdio", () => {
 	let home: string;
 	let project: string;
 	let channel: FakeChannel;
+	const params = { action: "listIssues", filters: { severity: ["warning", "error"] }, detail: "full" };
+	const range = { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } };
+	const data = { action: params.action, incomplete: false, result: {
+		status: "ready", projectKey: "C:/work/erp", checkMode: "all", total: 101, hasMore: true, nextCursor: "marker",
+		items: Array.from({ length: 100 }, (_, index) => ({
+			issueId: "item-" + index, ruleId: "test", sourceKey: "src", message: "",
+			file: "src/Test.bsl", range,
+		})),
+		rules: { test: { title: "Rule", area: "bsl", category: "style", severity: "warning", description: "Rule description" } },
+	} };
+	data.result.items[0].message = "ё".repeat(95_000 - JSON.stringify(data).length);
+	const pending = { action: params.action, incomplete: true, result: {
+		status: "pending", projectKey: data.result.projectKey, checkMode: "all", message: "Проверка выполняется",
+	} };
+	const error = { action: params.action, error: { code: "staleCursor", message: "Повторите без курсора" }, result: {
+		status: "error", projectKey: data.result.projectKey, checkMode: "all",
+	} };
 
 	before(async () => {
 		home = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-home-"));
@@ -66,9 +84,14 @@ describe("запуск MCP-сервера по stdio", () => {
 				} } };
 			}
 			if (request.params?.commandId === "1c-platform-tools.codeStyle.getIssues") {
-				const message = "Получение нарушений Code Style пока не реализовано";
+				const options = (request.params.args as { params: { cursor?: string } }[])[0];
+				if (options.params.cursor === "unknown-project") {
+					return { error: { code: "PROJECT_NOT_FOUND", message: "Проект не найден" } };
+				}
+				const reply = options.params.cursor === "expired" ? error : options.params.cursor === "marker" ? data : pending;
+				const failed = reply === error;
 				return { result: { ok: true, commandResult: {
-					success: false, exitCode: 1, stdout: "", stderr: message, data: { error: { code: "notImplemented", message } },
+					success: !failed, exitCode: failed ? 1 : 0, stdout: "", stderr: failed ? error.error.message : "", data: reply,
 				} } };
 			}
 			return { result: { ok: true, commandResult: { success: true, exitCode: 0, stdout: "профиль dev", stderr: "" } } };
@@ -143,9 +166,33 @@ describe("запуск MCP-сервера по stdio", () => {
 			assert.strictEqual(call?.params?.projectPath, project);
 			assert.deepStrictEqual(call?.params?.args, [{ params, wait: true }]);
 
-			const issues = await client.callTool({ name: "codeStyle_getIssues", arguments: {} });
-			assert.strictEqual(issues.isError, true);
-			assert.match(JSON.stringify(issues.content), /notImplemented/);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("ID-023-04-0015: stdio сохраняет pending, большой ready, error и транспортный отказ", async () => {
+		registerWindow(windowRegistryDir(home), { id: "erp", pipe: channel.pipe, folders: [project] });
+		const client = await startServer(home, project);
+		try {
+			assert.strictEqual(JSON.stringify(data).length, 95_000);
+			assert.ok(JSON.stringify(data, null, 2).length > 100_000);
+			for (const [cursor, expected] of [[undefined, pending], ["marker", data], ["expired", error]] as const) {
+				const payload = cursor ? { ...params, cursor } : params;
+				const answer = await client.callTool(
+					{ name: "codeStyle_getIssues", arguments: { params: payload, projectPath: project } },
+					undefined, { timeout: 90_000 },
+				);
+				assert.strictEqual(Boolean(answer.isError), expected === error);
+				const output = (answer.content as { text: string }[])[0].text;
+				assert.deepStrictEqual(JSON.parse(output.split("\nДанные:\n")[1]), expected);
+				assert.deepStrictEqual(channel.requests.at(-1)?.params?.args, [{ params: payload, wait: true }]);
+			}
+			const failed = await client.callTool({ name: "codeStyle_getIssues",
+				arguments: { params: { ...params, cursor: "unknown-project" }, projectPath: project } });
+			assert.strictEqual(failed.isError, true);
+			assert.match(JSON.stringify(failed.content), /PROJECT_NOT_FOUND/);
+			assert.doesNotMatch(JSON.stringify(failed.content), /Данные:/);
 		} finally {
 			await client.close();
 		}
