@@ -6,6 +6,7 @@ on:
   push:
     tags:
       - 'v*'
+      - '!v*-rev*' # Ревизии форка выпускаются только на GitHub.
   workflow_dispatch:
     inputs:
       version:
