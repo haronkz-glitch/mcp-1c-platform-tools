@@ -10,7 +10,7 @@ import type { CommandDescriptor } from "./commandDescriptor.js";
 import { formatCommandResult, isFailedResult } from "./formatCommandResult.js";
 import { logger } from "./loggerServer.js";
 import { describeCommand, uniqueToolName } from "./toolName.js";
-import { paramsForCommand } from "./toolParams.js";
+import { inputSchemaForCommand } from "./toolParams.js";
 
 /**
  * Таймаут для команд без ожидания (мс).
@@ -82,7 +82,7 @@ export interface CommandGateway {
  * Параметры вызова инструмента: набор полей зависит от команды.
  *
  * Поля, кроме projectPath и wait, уходят команде расширения как есть, поэтому
- * новый параметр в схеме инструмента ({@link paramsForCommand}) начинает работать
+ * новый параметр в схеме инструмента ({@link inputSchemaForCommand}) начинает работать
  * без правок здесь.
  */
 export interface ToolParams {
@@ -103,7 +103,7 @@ export const SERVER_INSTRUCTIONS = [
 	"",
 	"Подготовка базы и прогон тестов идут по порядку. Платформу, 1cv8 и ibcmd из терминала не ищут и не запускают. run_enterprise и run_designer открывают окно человеку. Повторный вызов после старта или падения окна подготовку не продолжает.",
 	"",
-	"Порядок для проекта 1С. Вид в env_status, поле projectKind: designer или edt. Проект onescript эту цепочку не проходит. Вид onec без исходников конфигурации: загрузку и сборку из исходников пропускают. 1) infobase_create: новая пустая база. С неё начинают, когда базы нет, когда отлаживают инициализацию или когда текущая база испорчена. Дальше загрузка идёт в неё с нуля. 2) Загрузка конфигурации с updateDb true. В новую пустую базу: cf_load. В уже загруженную выгрузку конфигуратора: cf_loadInc с sha (коммит прошлой загрузки, пустая строка это полная загрузка, вызов без sha отклоняется), обратно в исходники cf_dumpInc. У EDT повторная загрузка это cf_loadInc на vanessa-runner 3 без sha, на 2.x отказ, выгрузки изменений нет. 3) cfe_load с updateDb true; нет расширений решения, шаг пропускают. 4) test_loadExts. 5) Сборка внешних файлов, если исходники есть: epf_compileProc, epf_compileReport, test_compileEpf. Исходники могут быть выгрузкой конфигуратора или проектом EDT. Нет исходников, сборку пропускают. 6) infobase_runUpdateHandlers: это обработчики обновления. infobase_updateDb при загрузке с updateDb true отдельно не вызывают. 7) infobase_init; нет файла инициализации, шаг пропускают. 8) Тесты, которые есть в проекте: test_xunit, test_vanessa, test_yaxunit, test_onescript.",
+	"Порядок для проекта 1С. Вид в env_status, поле projectKind: designer или edt. Проект onescript эту цепочку не проходит. Вид onec без исходников конфигурации: загрузку и сборку из исходников пропускают. 1) infobase_create: новая пустая база. С неё начинают, когда базы нет, когда отлаживают инициализацию или когда текущая база испорчена. Дальше загрузка идёт в неё с нуля. 2) Для первой загрузки конфигурации вызови cf_load с updateDb true, для загрузки изменений используй cf_loadInc. Только в vanessa-runner 2.x при обновлении БД передай sha предыдущей загрузки или пустую строку для полной загрузки. 3) Если есть расширения решения, вызови cfe_load с updateDb true. Для загрузки их изменений в vanessa-runner 3 используй cfe_loadInc. 4) test_loadExts. 5) Сборка внешних файлов, если исходники есть: epf_compileProc, epf_compileReport, test_compileEpf. Исходники могут быть выгрузкой конфигуратора или проектом EDT. Нет исходников, сборку пропускают. 6) infobase_runUpdateHandlers: это обработчики обновления. infobase_updateDb при загрузке с updateDb true отдельно не вызывают. 7) infobase_init; нет файла инициализации, шаг пропускают. 8) Тесты, которые есть в проекте: test_xunit, test_vanessa, test_yaxunit, test_onescript.",
 	"",
 	"Проверки исходников базу не требуют и остальные шаги не заменяют. Необязательно syntaxCheck_run: ошибки возвращаются списком, их правят в модулях. У проекта edt добавляется test_validateEdt (vanessa-runner 3, результат в ответе). На выгрузке конфигуратора и на vanessa-runner 2 команда отказывает. edt_validate таблицу в ответ не кладёт.",
 	"",
@@ -115,7 +115,7 @@ export const SERVER_INSTRUCTIONS = [
 	"",
 	"В окне VS Code может быть несколько проектов (каталогов с packagedef), инструменты без projectPath выполняются в текущем. project_list возвращает проекты окна с их видом (designer и edt по формату исходного кода 1С, onec без исходного кода, onescript) и текущий проект, project_select с параметром root делает проект текущим, в том числе для пользователя. project_init создаёт packagedef в каталоге из обязательного projectPath и делает этот проект текущим: пустой каталог получает описание проекта 1С, каталог с файлами .os или каталогами классов и модулей — описание пакета OneScript. У остальных инструментов projectPath выполняет один вызов в указанном проекте и текущий проект не меняет; относительный путь считается от текущего проекта.",
 	"",
-	"По умолчанию инструмент ждёт завершения операции и возвращает исход: сводку прогона тестов, ошибки синтаксического контроля, код возврата и хвост вывода. Ожидание длится до получаса. Передавайте wait: false, только если пользователь хочет смотреть выполнение в терминале сам: тогда ответ подтверждает лишь запуск.",
+	"По умолчанию инструмент ждёт завершения операции до получаса. При wait: false ответ подтверждает только запуск. Для отладки сценария передавайте test_vanessaSessionRun параметр wait: false, затем проверяйте test_vanessaSessionStatus по полученному runId.",
 	"",
 	"Неуспех приходит с признаком ошибки: упавшие тесты, ошибки проверки, ненулевой код возврата, обрыв связи с расширением. Такой ответ нельзя считать выполненной работой.",
 	"",
@@ -160,8 +160,19 @@ export async function runTool(
 			projectPath,
 			timeoutMs
 		);
+		const failed = isFailedResult(result);
+		// В отличие от терминальной команды, VA при wait: false подтверждает приём идентификатором.
+		if (!failed && !wait && commandId === "1c-platform-tools.test.vanessaSessionRun") {
+			const runId = (result as { data?: { runId?: unknown } } | undefined)?.data?.runId;
+			if (typeof runId !== "string" || !runId.trim()) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "VA не подтвердила запуск. Проверьте состояние сеанса, runId не получен." }],
+				};
+			}
+		}
 		const text = formatCommandResult(result, returnsOutcome);
-		return isFailedResult(result)
+		return failed
 			? { content: [{ type: "text", text }], isError: true }
 			: { content: [{ type: "text", text }] };
 	} catch (err) {
@@ -211,7 +222,7 @@ export async function createMcpServer(
 					uniqueToolName(descriptor.id, usedNames),
 					{
 						description: describeCommand(descriptor),
-						inputSchema: paramsForCommand(descriptor.id),
+						inputSchema: inputSchemaForCommand(descriptor.id),
 					},
 					async (input) => runTool(gateway, descriptor.id, input as unknown as ToolParams, descriptor.supportsWait !== false)
 				);

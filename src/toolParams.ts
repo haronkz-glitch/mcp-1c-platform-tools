@@ -32,7 +32,7 @@ const settingsShape = {
 	settingsFile: z
 		.string()
 		.optional()
-		.describe("Путь к файлу настроек vanessa-runner относительно projectPath. По умолчанию: env.json"),
+		.describe("Путь к файлу настроек vanessa-runner относительно projectPath. По умолчанию используется активный профиль проекта"),
 	ibConnection: z
 		.string()
 		.optional()
@@ -42,7 +42,8 @@ const settingsShape = {
 const shaShape = {
 	sha: z
 		.string()
-		.describe("SHA коммита для инкрементальной загрузки. Пустая строка — полная загрузка"),
+		.optional()
+		.describe("SHA предыдущей загрузки для vanessa-runner 2.x с обновлением БД. Пустая строка запускает полную загрузку"),
 } as const;
 
 /** Команды тестовых расширений: отбор такой же, как у расширений решения. */
@@ -101,6 +102,36 @@ const enterpriseShape = {
 		.string()
 		.optional()
 		.describe("Строка параметров запуска /C для внешней обработки"),
+} as const;
+
+/** Прогон в открытом сеансе Vanessa Automation. */
+const vanessaSessionRunShape = {
+	wait: commonShape.wait.describe(
+		"По умолчанию true. Для отладки передайте false, сохраните runId из ответа и проверьте результат через test_vanessaSessionStatus"
+	),
+	featurePath: z
+		.string()
+		.trim()
+		.min(1)
+		.describe("Файл .feature: относительно projectPath или абсолютный. Каталог не принимается"),
+	scenario: z
+		.string()
+		.trim()
+		.min(1, "Укажите имя сценария или уберите scenario для запуска файла целиком")
+		.optional()
+		.describe(
+			"Точное имя сценария с учётом регистра. Перед сценарием выполняется Контекст файла. Для всего файла не передавайте scenario"
+		),
+} as const;
+
+/** Статус и остановка относятся к последнему прогону выбранного сеанса VA. */
+const vanessaRunIdShape = {
+	runId: z
+		.string()
+		.trim()
+		.min(1, "Укажите runId из ответа test_vanessaSessionRun")
+		.optional()
+		.describe("Идентификатор из test_vanessaSessionRun. При несовпадении команда отклоняется. Без поля выбирается последний прогон"),
 } as const;
 
 /** Управление сеансами: параметры разового вызова, подключение берётся из профиля. */
@@ -243,6 +274,8 @@ const LOAD_COMMANDS = [
 	"1c-platform-tools.cf.loadByList",
 	"1c-platform-tools.cf.loadIncrement",
 	"1c-platform-tools.cfe.load",
+	"1c-platform-tools.cfe.loadByList",
+	"1c-platform-tools.cfe.loadIncrement",
 ];
 
 const updateDbShape = {
@@ -364,6 +397,14 @@ const WITHOUT_SETTINGS = [
 /** Схема параметров инструмента: общие поля плюс применимые к команде. */
 export type ToolParamsShape = Record<string, z.ZodTypeAny>;
 
+const YAXUNIT_SESSION_COMMAND = "1c-platform-tools.test.yaxunitSessionRun";
+
+/** Не даём опечатке в отборе превратить запуск одного метода в запуск всего модуля. */
+export function inputSchemaForCommand(commandId: string) {
+	const shape = paramsForCommand(commandId);
+	return commandId === YAXUNIT_SESSION_COMMAND ? z.strictObject(shape) : z.object(shape);
+}
+
 /**
  * Собирает схему параметров под конкретную команду расширения.
  *
@@ -399,10 +440,23 @@ export function paramsForCommand(commandId: string): ToolParamsShape {
 		return { ...commonShape, ...odataQueryShape };
 	}
 
+	if (commandId === YAXUNIT_SESSION_COMMAND) {
+		return {
+			projectPath: commonShape.projectPath,
+			wait: z.literal(true).optional().default(true).describe("Дождаться результата YAxUnit"),
+			modulePath: z.string().trim().min(1).describe("Путь к Module.bsl общего модуля тестов относительно корня проекта"),
+			methods: z.array(z.string().trim().min(1)).min(1).optional()
+				.describe("Имена процедур без имени модуля. Без этого параметра выполняется весь модуль"),
+		};
+	}
+
 	const shape: ToolParamsShape = { ...commonShape };
 
 	if (!WITHOUT_SETTINGS.some((prefix) => commandId.startsWith(prefix))) {
 		Object.assign(shape, settingsShape);
+	}
+	if (commandId === "1c-platform-tools.edt.import") {
+		shape.projectName = z.string().optional().describe("Передайте имя проекта 1C:EDT для импорта конфигурации");
 	}
 	if (commandId === "1c-platform-tools.cf.loadIncrement") {
 		Object.assign(shape, shaShape);
@@ -429,6 +483,12 @@ export function paramsForCommand(commandId: string): ToolParamsShape {
 	}
 	if (commandId === "1c-platform-tools.test.configure") {
 		Object.assign(shape, frameworksShape);
+	}
+	if (commandId === "1c-platform-tools.test.vanessaSessionRun") {
+		Object.assign(shape, vanessaSessionRunShape);
+	}
+	if (commandId === "1c-platform-tools.test.vanessaSessionStatus" || commandId === "1c-platform-tools.test.vanessaSessionStop") {
+		Object.assign(shape, vanessaRunIdShape);
 	}
 	// Обработку и строку /C принимают и запуск Предприятия, и запуск обработки
 	if (commandId === "1c-platform-tools.run.enterprise" || commandId === "1c-platform-tools.epf.run") {

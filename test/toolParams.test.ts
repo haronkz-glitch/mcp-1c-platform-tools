@@ -41,9 +41,12 @@ describe("paramsForCommand", () => {
 		assert.ok(shape.includes("settingsFile"), "настройки прогона нужны");
 	});
 
-	it("инкрементальная загрузка получает sha", () => {
+	it("при загрузке изменений sha есть только у конфигурации", () => {
 		assert.ok(keys("1c-platform-tools.cf.loadIncrement").includes("sha"));
 		assert.ok(!keys("1c-platform-tools.cf.load").includes("sha"));
+		const cfe = keys("1c-platform-tools.cfe.loadIncrement");
+		assert.ok(!cfe.includes("sha"));
+		assert.ok(cfe.includes("extensions") && cfe.includes("updateDb"));
 	});
 
 	it("выбор профиля получает profile и обходится без настроек прогона", () => {
@@ -71,6 +74,14 @@ describe("paramsForCommand", () => {
 
 	it("настройка тестов получает frameworks", () => {
 		assert.ok(keys("1c-platform-tools.test.configure").includes("frameworks"));
+	});
+
+	it("прогон в сеансе Vanessa Automation получает файл и сценарий, состояние - прогон", () => {
+		const run = keys("1c-platform-tools.test.vanessaSessionRun");
+		assert.ok(run.includes("featurePath"));
+		assert.ok(run.includes("scenario"));
+		assert.ok(keys("1c-platform-tools.test.vanessaSessionStatus").includes("runId"));
+		assert.ok(!keys("1c-platform-tools.test.vanessaSessionStart").includes("featurePath"));
 	});
 
 	it("командам тестовых расширений тоже доступен отбор", () => {

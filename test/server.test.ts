@@ -7,12 +7,14 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CommandDescriptor } from "../src/commandDescriptor.js";
 import { ChannelError } from "../src/channelClient.js";
 import { createMcpServer, CommandGateway, type McpServerOptions } from "../src/server.js";
+import { fixturePath } from "./helpers/fakeWindow.js";
 
 /** Вызов команды, записанный подделкой шлюза. */
 interface RecordedCall {
@@ -52,6 +54,12 @@ class FakeGateway implements CommandGateway {
 	}
 }
 
+/**
+ * В окне VS Code с проектом 1C:Конфигуратор взять MCP_1C_WINDOW из getMcpWindow().
+ * Из ответа listCommands по IPC сохранить cf.loadIncrement и cfe.loadIncrement.
+ */
+const incrementalLoads: CommandDescriptor[] = JSON.parse(readFileSync(fixturePath("incremental-loads.json"), "utf8"));
+
 const DESCRIPTORS: CommandDescriptor[] = [
 	{
 		id: "1c-platform-tools.test.xunit",
@@ -59,12 +67,7 @@ const DESCRIPTORS: CommandDescriptor[] = [
 		category: "1C: Тестирование",
 		supportsWait: true,
 	},
-	{
-		id: "1c-platform-tools.cf.loadIncrement",
-		title: "Загрузить изменения (git diff)",
-		category: "1C: Конфигурация",
-		supportsWait: true,
-	},
+	...incrementalLoads,
 	{
 		id: "1c-platform-tools.run.designer",
 		title: "Запустить Конфигуратор",
@@ -104,7 +107,8 @@ describe("createMcpServer", () => {
 
 		assert.ok(xunitProps.includes("projectPath") && xunitProps.includes("wait"));
 		assert.ok(!xunitProps.includes("sha"), "sha прогону тестов не нужен");
-		assert.ok(incrementProps.includes("sha"), "инкрементальной загрузке sha нужен");
+		assert.ok(incrementProps.includes("sha"));
+		assert.ok(!increment?.inputSchema.required?.includes("sha"));
 		await client.close();
 	});
 
@@ -143,13 +147,167 @@ describe("createMcpServer", () => {
 
 		await client.callTool({
 			name: "cf_loadInc",
-			arguments: { projectPath: "C:/work/erp", sha: "", updateDb: true },
+			arguments: { projectPath: "C:/work/erp", updateDb: true },
 		});
 
 		const flags = (gateway.calls[0].args?.[0] ?? {}) as Record<string, unknown>;
 		assert.strictEqual(flags.updateDb, true, "параметр команды должен доходить до расширения");
+		assert.ok(!("sha" in flags));
 		assert.ok(!('projectPath' in flags), "projectPath адресует проект, а не команду");
 		await client.close();
+	});
+
+	it("cfe_loadInc передаёт выбранные расширения и режим обновления БД", async () => {
+		const gateway = new FakeGateway(DESCRIPTORS);
+		const client = await connect(gateway);
+		const extensions = ["МоёРасширение"];
+		for (const updateDb of [true, false]) {
+			await client.callTool({ name: "cfe_loadInc", arguments: { extensions, updateDb } });
+			const call = gateway.calls.at(-1);
+			assert.strictEqual(call?.commandId, "1c-platform-tools.cfe.loadIncrement");
+			const flags = call.args?.[0] as Record<string, unknown>;
+			assert.deepStrictEqual(flags.extensions, extensions);
+			assert.strictEqual(flags.updateDb, updateDb);
+		}
+		await client.close();
+	});
+
+	it("cfe_loadByList передаёт решение об обновлении БД без ожидания завершения", async () => {
+		const commandId = "1c-platform-tools.cfe.loadByList";
+		const gateway = new FakeGateway([{ id: commandId }]);
+		const client = await connect(gateway);
+		for (const updateDb of [false, true]) {
+			const options = { wait: false, updateDb, extensions: ["МоёРасширение"] };
+			await client.callTool({ name: "cfe_loadByList", arguments: options });
+			assert.deepStrictEqual(gateway.calls.at(-1)?.args, [options]);
+		}
+		await client.close();
+	});
+
+	it("edt_import передаёт имя проекта в окно", async () => {
+		const commandId = "1c-platform-tools.edt.import";
+		const gateway = new FakeGateway([{ id: commandId }]);
+		const client = await connect(gateway);
+		await client.callTool({ name: "edt_import", arguments: { projectName: "УчётДемо" } });
+		assert.deepStrictEqual(gateway.calls.at(-1)?.args, [{ wait: true, projectName: "УчётДемо" }]);
+		await client.close();
+	});
+
+	it("сеанс YAxUnit передаёт один модуль, сохраняет отбор и отклоняет пустые параметры", async () => {
+		const commandId = "1c-platform-tools.test.yaxunitSessionRun";
+		const gateway = new FakeGateway([{ id: commandId, supportsWait: true }]);
+		const client = await connect(gateway);
+		const name = "test_yaxunitSessionRun";
+		const projectPath = "C:/work/erp";
+		const modulePath = "tests/cfe/tests/CommonModules/ТестыСкидки/Ext/Module.bsl";
+		const methods = ["ОптоваяСкидка", "СкидкаНаКомплект"];
+		try {
+			for (const params of [{}, { modulePath: " " }, { modulePath, methods: [] },
+				{ modulePath, methods: [" "] }, { modulePath, wait: false }]) {
+				assert.strictEqual((await client.callTool({ name, arguments: params })).isError, true);
+			}
+			assert.deepStrictEqual(gateway.calls, []);
+			await client.callTool({ name, arguments: { projectPath, modulePath, methods } });
+			await client.callTool({ name, arguments: { modulePath } });
+			assert.deepStrictEqual(gateway.calls, [
+				{ commandId, args: [{ wait: true, modulePath, methods }], projectPath },
+				{ commandId, args: [{ wait: true, modulePath }], projectPath: undefined },
+			]);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("опечатка в отборе или подмена профиля не запускает модуль YAxUnit", async () => {
+		const gateway = new FakeGateway([{ id: "1c-platform-tools.test.yaxunitSessionRun", supportsWait: true }]);
+		const client = await connect(gateway);
+		const modulePath = "tests/cfe/tests/CommonModules/ТестыСкидки/Ext/Module.bsl";
+		try {
+			for (const params of [
+				{ method: "ОптоваяСкидка" },
+				{ settingsFile: "another.json" },
+				{ methods: ["ОптоваяСкидка"], ibConnection: "/F./another" },
+			]) {
+				const result = await client.callTool({ name: "test_yaxunitSessionRun", arguments: { modulePath, ...params } });
+				assert.strictEqual(result.isError, true);
+			}
+			assert.deepStrictEqual(gateway.calls, []);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("вызовы сеанса Vanessa передают путь, сценарий и идентификатор прогона", async () => {
+		const runId = "ee44af55-f5ee-42ad-9553-72f453b03f4a";
+		const gateway = new FakeGateway([
+			{ id: "1c-platform-tools.test.vanessaSessionRun", supportsWait: true },
+			{ id: "1c-platform-tools.test.vanessaSessionStatus", supportsWait: true },
+			{ id: "1c-platform-tools.test.vanessaSessionStop", supportsWait: true },
+		], { success: true, exitCode: 0, stdout: "", stderr: "", data: { runId } });
+		const client = await connect(gateway);
+		try {
+			const missing = await client.callTool({ name: "test_vanessaSessionRun", arguments: { featurePath: " " } });
+			assert.strictEqual(missing.isError, true);
+			for (const blank of ["", "  "]) {
+				const invalid = await client.callTool({
+					name: "test_vanessaSessionRun", arguments: { featurePath: "features/Валюты.feature", scenario: blank },
+				});
+				assert.strictEqual(invalid.isError, true);
+				for (const name of ["test_vanessaSessionStatus", "test_vanessaSessionStop"]) {
+					assert.strictEqual((await client.callTool({ name, arguments: { runId: blank } })).isError, true);
+				}
+			}
+			assert.deepStrictEqual(gateway.calls, []);
+
+			const run = await client.callTool({
+				name: "test_vanessaSessionRun",
+				arguments: { projectPath: "C:/work/erp", featurePath: "features/Валюты.feature", scenario: "Открытие списка валют" },
+			});
+			assert.notStrictEqual(run.isError, true);
+			const background = await client.callTool({
+				name: "test_vanessaSessionRun",
+				arguments: { featurePath: "features/Валюты.feature", wait: false },
+			});
+			assert.notStrictEqual(background.isError, true);
+			assert.ok(JSON.stringify(background.content).includes(runId));
+			const status = await client.callTool({ name: "test_vanessaSessionStatus", arguments: { runId } });
+			assert.notStrictEqual(status.isError, true);
+			const stop = await client.callTool({ name: "test_vanessaSessionStop", arguments: { runId } });
+			assert.notStrictEqual(stop.isError, true);
+			assert.deepStrictEqual(gateway.calls, [
+				{
+					commandId: "1c-platform-tools.test.vanessaSessionRun",
+					args: [{ wait: true, featurePath: "features/Валюты.feature", scenario: "Открытие списка валют" }],
+					projectPath: "C:/work/erp",
+				},
+				{
+					commandId: "1c-platform-tools.test.vanessaSessionRun",
+					args: [{ wait: false, featurePath: "features/Валюты.feature" }],
+					projectPath: undefined,
+				},
+				{ commandId: "1c-platform-tools.test.vanessaSessionStatus", args: [{ wait: true, runId }], projectPath: undefined },
+				{ commandId: "1c-platform-tools.test.vanessaSessionStop", args: [{ wait: true, runId }], projectPath: undefined },
+			]);
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("VA без ожидания сообщает отказ и не подтверждает запуск без runId", async () => {
+		for (const result of [null, { success: true, exitCode: 0 }, { success: false, exitCode: -1, stderr: "INVALID_PARAMS" }]) {
+			const gateway = new FakeGateway([{ id: "1c-platform-tools.test.vanessaSessionRun", supportsWait: true }], result);
+			const client = await connect(gateway);
+			try {
+				const reply = await client.callTool({
+					name: "test_vanessaSessionRun",
+					arguments: { featurePath: "features/Валюты.feature", scenario: "Нет такого сценария", wait: false },
+				});
+				assert.strictEqual(reply.isError, true);
+				assert.match(JSON.stringify(reply.content), result?.success === false ? /INVALID_PARAMS/ : /runId/);
+			} finally {
+				await client.close();
+			}
+		}
 	});
 
 	it("запрос к OData передаёт тело записи и параметры выборки команде", async () => {
